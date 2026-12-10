@@ -99,12 +99,21 @@ def _code_chip(it: Item) -> str:
     return f'<span class="code">{_esc(" · ".join(codes[:2]))}</span>' if codes else ""
 
 
+def _q(it: Item) -> str:
+    """Lowercased searchable blob for an item: title, summary, source, and every
+    tag (so CVE IDs that aren't shown in the row are still findable)."""
+    parts = [getattr(it, "title", ""), getattr(it, "summary", ""), getattr(it, "source", "")]
+    parts += [str(t) for t in (getattr(it, "tags", []) or [])]
+    return _esc(" ".join(p for p in parts if p).lower())
+
+
 def _hero(it: Item) -> str:
     words = [t for t in it.tags if not _CODE.match(t)][:1]
     wpill = f'<span class="wpill">{_esc(words[0])}</span>' if words else ""
     return (
         f'<a class="hero" href="{_esc(it.link)}" target="_blank" rel="noopener" '
-        f'data-cat="{getattr(it,"category","news")}" data-sev="{it.severity}" data-src="{_esc(it.source)}">'
+        f'data-cat="{getattr(it,"category","news")}" data-sev="{it.severity}" data-src="{_esc(it.source)}" '
+        f'data-q="{_q(it)}">'
         f'<div class="hpills"><span class="sev sev-{it.severity}">{_LABEL.get(it.severity,"INFO")}</span>{wpill}</div>'
         f'<div class="htitle">{_esc(it.title)}</div>'
         f'<div class="hsum">{_esc(it.summary[:180])}</div>'
@@ -117,11 +126,26 @@ def _hero(it: Item) -> str:
 def _row(it: Item) -> str:
     return (
         f'<a class="row" href="{_esc(it.link)}" target="_blank" rel="noopener" '
-        f'data-cat="{getattr(it,"category","news")}" data-sev="{it.severity}" data-src="{_esc(it.source)}">'
+        f'data-cat="{getattr(it,"category","news")}" data-sev="{it.severity}" data-src="{_esc(it.source)}" '
+        f'data-q="{_q(it)}">'
         f'<span class="rdot" style="background:{_DOT.get(it.severity, "#7c8699")}"></span>'
         f'<div><div class="rtitle">{_esc(it.title)}</div>'
         f'<div class="rmeta">{_esc(it.source)} &middot; {_date(it.published)} &middot; {_ago(it.published)}</div></div></a>'
     )
+
+
+def _pick_lead(items: list[Item]) -> Item:
+    """Choose the LEAD THREAT (items are score-sorted):
+    1) an actively-exploited critical always leads (safety first);
+    2) otherwise a significant healthcare breach leads (health, critical/high);
+    3) otherwise the top-scored item."""
+    for it in items:
+        if getattr(it, "severity", "") == "critical" and "exploited" in getattr(it, "tags", []):
+            return it
+    for it in items:
+        if getattr(it, "category", "") == "health" and getattr(it, "severity", "") in ("critical", "high"):
+            return it
+    return items[0]
 
 
 def _panel(period: str, items: list[Item], sections, section_limits, cap) -> str:
@@ -130,7 +154,7 @@ def _panel(period: str, items: list[Item], sections, section_limits, cap) -> str
         return (f'<section class="panel{active}" data-p="{period}">'
                 f'<p class="empty">No notable items in this window. All quiet.</p></section>')
 
-    lead = items[0]  # single most important item across all categories
+    lead = _pick_lead(items)  # healthcare breach leads, unless an exploited-critical exists
     body = f'<div class="lead-label">&#9679; LEAD THREAT</div>{_hero(lead)}'
 
     # bucket the rest by display category (items are already score-sorted)
@@ -353,8 +377,8 @@ def _mobile_ribbons(digests, iocs) -> str:
 
     cve_rib = _ribbon(cve_cells, "cve", "ltr") or '<div class="rl-empty">No CVE numbers.</div>'
     hash_rib = _ribbon(h_cells, "hash", "rtl") or '<div class="rl-empty">No hash IOCs available.</div>'
-    cve_html = f'<div class="mrib mtop"><div class="mrib-l">CVE NUMBERS &middot; auto-scroll</div>{cve_rib}</div>'
-    hash_html = f'<div class="mrib mhash"><div class="mrib-l">HASH IOCs &middot; auto-scroll</div>{hash_rib}</div>'
+    cve_html = f'<div class="mrib mtop"><div class="mrib-l">CVE NUMBERS</div>{cve_rib}</div>'
+    hash_html = f'<div class="mrib mhash"><div class="mrib-l">HASH IOCs</div>{hash_rib}</div>'
     disc_html = f'<div class="mfoot">{_DISCLAIMER}</div>'
     return cve_html, hash_html, disc_html
 
@@ -382,10 +406,21 @@ def render_inner(digests: dict[str, list[Item]], display=None, sources=None, ioc
         _panel(p, digests.get(p, []), sections, section_limits, cap) for p, _ in _TABS
     )
     mcve, mhash, mdisc = _mobile_ribbons(digests, iocs)
+    search = (
+        '<div class="cin-search">'
+        '<svg class="cin-ic" viewBox="0 0 24 24" width="15" height="15" fill="none" '
+        'stroke="currentColor" stroke-width="2" stroke-linecap="round">'
+        '<circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>'
+        '<input id="cinq" type="search" autocomplete="off" spellcheck="false" '
+        'placeholder="Search IOCs &mdash; CVE, hash, keyword&hellip;">'
+        '<span id="cinqn" class="cin-n"></span>'
+        '<button id="cinqx" class="cin-x" type="button" aria-label="Clear search">&times;</button>'
+        '</div>'
+    )
     side = f'<aside class="side">{dash}</aside>'
     main = f'<div class="main"><div class="tabs">{tabs}</div>{strip}{mhash}{panels}</div>'
     rail = _rail(digests, sources, iocs)
-    return f'{mcve}<div class="layout">{side}{main}{rail}</div>{mdisc}'
+    return f'{mcve}{search}<div class="layout">{side}{main}{rail}</div>{mdisc}'
 
 
 _STYLE = """
@@ -435,7 +470,7 @@ body{margin:0;background:var(--bg);color:var(--text);font:16px/1.55 var(--font);
 .layout{display:block}
 .top{display:flex;align-items:center;justify-content:space-between;margin:4px 2px 20px}
 .brand{display:flex;align-items:center;gap:10px}
-.brand .mk{font-size:28px;color:var(--accent)}
+.brand .mk{width:30px;height:30px;display:flex;align-items:center}
 .brand .nm{font-size:26px;font-weight:800;letter-spacing:2px;background:linear-gradient(92deg,var(--text),var(--accent));-webkit-background-clip:text;background-clip:text;-webkit-text-fill-color:transparent}
 .pill{font-size:11.5px;color:var(--muted);background:var(--surface-3);border:1px solid var(--border);padding:5px 10px;border-radius:999px;display:flex;align-items:center;gap:5px}
 .pill .live{width:6px;height:6px;border-radius:50%;background:var(--accent)}
@@ -473,6 +508,7 @@ body{margin:0;background:var(--bg);color:var(--text);font:16px/1.55 var(--font);
 .gate{max-width:380px;margin:9vh auto;text-align:center;background:var(--surface-2);border:1px solid var(--border);border-radius:20px;padding:36px 30px}
 .gate .lk{font-size:42px;color:var(--accent);line-height:1}
 .gate p{color:var(--text-3);font-size:14px;margin:14px 0 4px}
+.rem{display:flex;align-items:center;gap:7px;justify-content:center;color:var(--muted-3);font-size:12.5px;margin:4px 0 10px}
 .gate input{width:100%;padding:12px;font-size:16px;border-radius:12px;border:1px solid var(--border);background:var(--surface-3);color:var(--text);margin:12px 0}
 .gate button{width:100%;padding:12px;font-size:15px;font-weight:500;border:none;border-radius:12px;background:var(--accent);color:var(--accent-ink);cursor:pointer}
 .err{color:var(--danger);font-size:13px;min-height:18px;margin-top:8px}
@@ -502,6 +538,18 @@ body{margin:0;background:var(--bg);color:var(--text);font:16px/1.55 var(--font);
 .stab.on{background:var(--accent);border-color:var(--accent);color:var(--accent-ink2);font-weight:600}
 .disclaimer{margin-top:18px;padding:11px 13px;background:var(--surface-1);border:1px solid var(--border);border-radius:12px;font-size:11px;line-height:1.55;color:var(--muted-3)}
 .disclaimer b{color:var(--muted)}
+/* IOC / keyword search */
+.cin-search{position:relative;display:flex;align-items:center;gap:9px;background:var(--surface-2);border:1px solid var(--border);border-radius:var(--r-pill);padding:9px 15px;margin:0 0 16px}
+.cin-search:focus-within{border-color:var(--accent-2)}
+.cin-ic{color:var(--muted-3);flex:0 0 auto}
+.cin-search input{flex:1;min-width:0;border:none;background:none;color:var(--text);font:15px/1.4 var(--font);outline:none;padding:0}
+.cin-search input::placeholder{color:var(--muted-3)}
+.cin-search input::-webkit-search-cancel-button{-webkit-appearance:none}
+.cin-n{flex:0 0 auto;font-size:11px;color:var(--muted-3);white-space:nowrap}
+.cin-x{flex:0 0 auto;border:none;background:none;color:var(--muted-3);font-size:21px;line-height:1;cursor:pointer;padding:0 2px;display:none}
+.cin-search.has .cin-x{display:block}
+.mrib.searching .mrib-track{transform:none!important;flex-wrap:wrap;white-space:normal}
+.mrib.searching .mribbon{overflow:visible}
 /* mobile CVE/hash ticker ribbons (hidden on wide desktop where the rail shows them) */
 .mfoot{margin-top:20px}
 .mrib{margin-bottom:8px}
@@ -600,13 +648,21 @@ def _shell(now, inner, share_url, brand, encrypted) -> str:
             f'<script>try{{document.documentElement.dataset.theme=localStorage.getItem("cindera-theme")||"dark"}}catch(e){{}}</script>'
             f'</head><body><div class="wrap">'
             f'<div class="top"><div class="brand">'
-            f'<span class="mk">&#128737;</span><span class="nm">{_esc(name.upper())}</span></div>'
+            f'<span class="mk"><svg viewBox="0 0 1024 1024" width="30" height="30" aria-label="Cindera">'
+            f'<defs><linearGradient id="mkE" x1="0" y1="1" x2="1" y2="0">'
+            f'<stop offset="0" stop-color="#E8421C"/><stop offset=".55" stop-color="#FF7A2E"/>'
+            f'<stop offset="1" stop-color="#FFC15A"/></linearGradient></defs>'
+            f'<path d="M710 314 A280 280 0 1 0 710 710" fill="none" stroke="url(#mkE)" stroke-width="104" stroke-linecap="round"/>'
+            f'<path d="M512 372 C560 438 598 476 598 546 A86 86 0 0 1 426 546 C426 476 464 438 512 372 Z" fill="url(#mkE)"/>'
+            f'<path d="M512 486 C534 516 550 536 550 566 A38 38 0 0 1 474 566 C474 536 490 516 512 486 Z" fill="var(--bg)"/>'
+            f'<circle cx="790" cy="512" r="30" fill="#FFC15A"/></svg></span>'
+            f'<span class="nm">{_esc(name.upper())}</span></div>'
             f'<div class="top-r"><button class="tbtn" id="themeBtn" aria-label="Toggle light/dark theme">&#9728;</button>'
             f'<span class="pill"><span class="live"></span>Updated {now:%H:%M} UTC</span></div></div>'
             f'<div class="tag">{_esc(tagline)} &middot; {now:%a %d %b %Y} UTC</div>')
     foot = (f'<div class="share-wrap"><a class="share" href="{wa}">&#128172; Share to group</a></div>'
             f'<div class="foot">Members only &middot; every item links to its source. '
-            f'Verify before acting.</div></div>')
+            f'Verify before acting.<br>Built by Nagaraj Vangapally</div></div>')
 
     tab_js = ("function bindTabs(){document.querySelectorAll('.tab').forEach(function(t){"
               "t.onclick=function(){var p=t.dataset.t;"
@@ -617,7 +673,8 @@ def _shell(now, inner, share_url, brand, encrypted) -> str:
               "};});}")
 
     filter_js = (
-        "var CF={src:'',cat:'',sev:''};"
+        "var CF={src:'',cat:'',sev:'',q:''};"
+        "function cinMatch(t){return !CF.q||(t||'').toLowerCase().indexOf(CF.q)>=0;}"
         # sources that have >=1 item in the ACTIVE panel matching the current cat/sev
         "function cinPresent(){var p=document.querySelector('.panel.active'),m={};"
         "if(p)p.querySelectorAll('[data-cat]').forEach(function(el){"
@@ -629,7 +686,8 @@ def _shell(now, inner, share_url, brand, encrypted) -> str:
         "p.querySelectorAll('[data-cat]').forEach(function(el){"
         "var ok=(!CF.src||el.getAttribute('data-src')===CF.src)"
         "&&(!CF.cat||el.getAttribute('data-cat')===CF.cat)"
-        "&&(!CF.sev||el.getAttribute('data-sev')===CF.sev);"
+        "&&(!CF.sev||el.getAttribute('data-sev')===CF.sev)"
+        "&&cinMatch(el.getAttribute('data-q')||el.textContent);"
         "el.style.display=ok?'':'none';});"
         "p.querySelectorAll('.lead-label').forEach(function(l){var h=l.nextElementSibling;"
         "l.style.display=(h&&h.style.display==='none')?'none':'';});"
@@ -640,6 +698,17 @@ def _shell(now, inner, share_url, brand, encrypted) -> str:
         # hide source chips with no items in the current view
         "document.querySelectorAll('.stab').forEach(function(c){var s=c.getAttribute('data-fsrc');"
         "c.style.display=(s===''||m[s])?'':'none';});"
+        # IOC ribbons: when searching, freeze+wrap and show only matching cells (hide the duplicated 2nd half)
+        "document.querySelectorAll('.mrib').forEach(function(rb){rb.classList.toggle('searching',!!CF.q);"
+        "rb.querySelectorAll('.mrib-track').forEach(function(tr){var ch=tr.children,hf=ch.length/2;"
+        "for(var i=0;i<ch.length;i++){var dup=CF.q&&i>=hf;"
+        "ch[i].style.display=((!dup)&&cinMatch(ch[i].textContent))?'':'none';}});});"
+        # match count + clear-button visibility
+        "var sb=document.querySelector('.cin-search');if(sb)sb.classList.toggle('has',!!CF.q);"
+        "var nn=document.getElementById('cinqn');if(nn){if(CF.q){var pv=0,ap=document.querySelector('.panel.active');"
+        "if(ap)ap.querySelectorAll('[data-cat]').forEach(function(e){if(e.style.display!=='none')pv++;});"
+        "var hv=0;document.querySelectorAll('.mrib .mrib-i').forEach(function(e){if(e.style.display!=='none')hv++;});"
+        "var tot=pv+hv;nn.textContent=tot?(tot+' match'+(tot===1?'':'es')):'No matches';}else nn.textContent='';}"
         "cinPaint();}"
         "function cinPaint(){"
         "document.querySelectorAll('.chip.cl[data-fc]').forEach(function(c){c.classList.toggle('on',CF.cat!==''&&c.getAttribute('data-fc')===CF.cat)});"
@@ -657,6 +726,9 @@ def _shell(now, inner, share_url, brand, encrypted) -> str:
         "if(c.style.display==='none')return;"
         "var v=c.getAttribute('data-fsrc');CF.src=(CF.src===v?'':v);cinUpdate();};});"
         "cinUpdate();}"                                          # initial pass: hide empty sources for Daily
+        "function bindSearch(){var q=document.getElementById('cinq');if(!q)return;"
+        "q.oninput=function(){CF.q=(q.value||'').trim().toLowerCase();cinUpdate();};"
+        "var x=document.getElementById('cinqx');if(x)x.onclick=function(){q.value='';CF.q='';cinUpdate();q.focus();};}"
     )
 
     extra_js = (
@@ -695,11 +767,12 @@ def _shell(now, inner, share_url, brand, encrypted) -> str:
     )
 
     if encrypted is None:
-        return head + f'<div id="app">{inner}</div>' + foot + f'<script>{tab_js}{filter_js}{extra_js}bindTabs();bindFilter();railAuto();bindActs();bindTheme();hoistCve();tickers();</script></body></html>'
+        return head + f'<div id="app">{inner}</div>' + foot + f'<script>{tab_js}{filter_js}{extra_js}bindTabs();bindFilter();bindSearch();railAuto();bindActs();bindTheme();tickers();</script></body></html>'
 
     gate = ('<div id="gate" class="gate"><div class="lk">&#128274;</div>'
             '<p>Members only. Enter the group passphrase.</p>'
             '<input id="pw" type="password" placeholder="Passphrase" autocomplete="off">'
+            '<label class="rem"><input id="rem" type="checkbox"> Remember on this device</label>'
             '<button id="go">Unlock</button><div id="err" class="err"></div></div>'
             '<div id="app" style="display:none"></div>')
     dec_js = (
@@ -713,13 +786,17 @@ def _shell(now, inner, share_url, brand, encrypted) -> str:
         "return dec.decode(await crypto.subtle.decrypt({name:'AES-GCM',iv:iv},k,ct));}"
         "async function attempt(p){try{document.getElementById('app').innerHTML=await unlock(p);"
         "document.getElementById('gate').style.display='none';"
-        "document.getElementById('app').style.display='block';bindTabs();bindFilter();railAuto();bindActs();bindTheme();hoistCve();tickers();return true;}catch(e){return false;}}"
+        "document.getElementById('app').style.display='block';bindTabs();bindFilter();bindSearch();railAuto();bindActs();bindTheme();tickers();return true;}catch(e){return false;}}"
         "document.getElementById('go').onclick=async function(){var p=document.getElementById('pw').value;"
         "if(!p){document.getElementById('err').textContent='Enter the passphrase';return;}"
         "document.getElementById('err').textContent='Checking…';"
-        "if(!await attempt(p))document.getElementById('err').textContent='Wrong passphrase';};"
+        "if(await attempt(p)){var r=document.getElementById('rem');"
+        "if(r&&r.checked){try{localStorage.setItem('cindera-pw',p)}catch(e){}}}"
+        "else document.getElementById('err').textContent='Wrong passphrase';};"
         "document.getElementById('pw').addEventListener('keydown',function(e){"
         "if(e.key==='Enter')document.getElementById('go').click();});"
-        "(function(){var m=location.hash.match(/k=([^&]+)/);if(m)attempt(decodeURIComponent(m[1]));})();"
+        # auto-unlock: 1) shared #k= link, 2) remembered passphrase on this device (opt-in; app-gated)
+        "(function(){var m=location.hash.match(/k=([^&]+)/);if(m){attempt(decodeURIComponent(m[1]));return;}"
+        "try{var sp=localStorage.getItem('cindera-pw');if(sp)attempt(sp);}catch(e){}})();"
     )
     return head + gate + foot + f'<script>{tab_js}{filter_js}{extra_js}{dec_js}</script></body></html>'
