@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import re
 import time
 from dataclasses import dataclass, field
@@ -247,16 +248,57 @@ def _parse_threatfox(text: str, limit: int) -> list[dict]:
     return out
 
 
+def _parse_threatfox_json(data: dict, limit: int) -> list[dict]:
+    """Parse the ThreatFox get_iocs JSON response into hash IOCs."""
+    out: list[dict] = []
+    for d in (data.get("data") or []):
+        t = (d.get("ioc_type") or "").lower()
+        if not t.endswith("_hash"):
+            continue
+        val = (d.get("ioc") or "").strip()
+        if not val:
+            continue
+        malware = d.get("malware_printable") or d.get("malware") or "Unknown"
+        iid = str(d.get("id") or "")
+        tags = d.get("tags") or []
+        m = _CVE_RE.search(" ".join(tags) + " " + str(malware))
+        out.append({
+            "hash": val,
+            "htype": t.replace("_hash", "").upper(),
+            "malware": malware,
+            "cve": m.group(0).upper() if m else "",
+            "link": f"https://threatfox.abuse.ch/ioc/{iid}/" if iid else "https://threatfox.abuse.ch/",
+        })
+        if len(out) >= limit:
+            break
+    return out
+
+
 def fetch_iocs(limit: int = 40) -> list[dict]:
-    """Recent malware hash IOCs from abuse.ch ThreatFox (free, no key).
-    Never raises — an unreachable IOC feed just yields an empty hash panel."""
-    url = "https://threatfox.abuse.ch/export/csv/recent/"
+    """Recent malware hash IOCs from abuse.ch ThreatFox via the authenticated API.
+    As of 2026-10-22 abuse.ch retired the anonymous CSV export; a free Auth-Key is
+    now required (get one at https://auth.abuse.ch/ and set THREATFOX_AUTH_KEY).
+    Never raises — a missing key or unreachable API just yields an empty hash panel."""
+    import json
+    key = os.environ.get("THREATFOX_AUTH_KEY", "").strip()
+    if not key:
+        print("  ! ThreatFox IOCs: THREATFOX_AUTH_KEY not set — hash feed skipped "
+              "(free key at https://auth.abuse.ch/)")
+        return []
+    url = "https://threatfox-api.abuse.ch/api/v1/"
+    body = json.dumps({"query": "get_iocs", "days": 3}).encode()
+    hdrs = dict(_HDRS)
+    hdrs.update({"Auth-Key": key, "Content-Type": "application/json", "Accept": "application/json"})
     try:
-        text = _http_get(url, timeout=30).decode("utf-8", "replace")
+        with urlopen(Request(url, data=body, headers=hdrs), timeout=30) as r:
+            data = json.loads(r.read().decode("utf-8", "replace"))
     except Exception as exc:  # noqa: BLE001
         print(f"  ! ThreatFox IOCs: fetch failed ({exc})")
         return []
-    iocs = _parse_threatfox(text, limit)
+    if data.get("query_status") != "ok":
+        print(f"  ! ThreatFox IOCs: API status '{data.get('query_status')}' (check Auth-Key)")
+        return []
+    iocs = _parse_threatfox_json(data, limit)
     print(f"  · ThreatFox IOCs: {len(iocs)} hashes")
     return iocs
 
@@ -329,3 +371,153 @@ def collect(sources: list[dict], period: str) -> list[Item]:
     deduped = dedupe(raw)
     print(f"Collected {len(raw)} items → {len(deduped)} after dedupe")
     return deduped
+
+
+# =========================================================================
+# Threat Heat Map data: geo-tagged malicious infrastructure (country-level).
+# Sources: abuse.ch Feodo Tracker (C2 IPs incl. country) + ThreatFox (IP IOCs,
+# geolocated via a free CC0 IP->country dataset) + CISA KEV flags (joined in
+# build.py). Everything here is best-effort and NEVER raises: any failure just
+# yields fewer/no map rows so the daily build is never broken.
+# =========================================================================
+
+ISO2_TO_NUM = {"AD":"020", "AE":"784", "AF":"004", "AG":"028", "AI":"660", "AL":"008", "AM":"051", "AO":"024", "AQ":"010", "AR":"032", "AS":"016", "AT":"040", "AU":"036", "AW":"533", "AX":"248", "AZ":"031", "BA":"070", "BB":"052", "BD":"050", "BE":"056", "BF":"854", "BG":"100", "BH":"048", "BI":"108", "BJ":"204", "BL":"652", "BM":"060", "BN":"096", "BO":"068", "BQ":"535", "BR":"076", "BS":"044", "BT":"064", "BV":"074", "BW":"072", "BY":"112", "BZ":"084", "CA":"124", "CC":"166", "CD":"180", "CF":"140", "CG":"178", "CH":"756", "CI":"384", "CK":"184", "CL":"152", "CM":"120", "CN":"156", "CO":"170", "CR":"188", "CU":"192", "CV":"132", "CW":"531", "CX":"162", "CY":"196", "CZ":"203", "DE":"276", "DJ":"262", "DK":"208", "DM":"212", "DO":"214", "DZ":"012", "EC":"218", "EE":"233", "EG":"818", "EH":"732", "ER":"232", "ES":"724", "ET":"231", "FI":"246", "FJ":"242", "FK":"238", "FM":"583", "FO":"234", "FR":"250", "GA":"266", "GB":"826", "GD":"308", "GE":"268", "GF":"254", "GG":"831", "GH":"288", "GI":"292", "GL":"304", "GM":"270", "GN":"324", "GP":"312", "GQ":"226", "GR":"300", "GS":"239", "GT":"320", "GU":"316", "GW":"624", "GY":"328", "HK":"344", "HM":"334", "HN":"340", "HR":"191", "HT":"332", "HU":"348", "ID":"360", "IE":"372", "IL":"376", "IM":"833", "IN":"356", "IO":"086", "IQ":"368", "IR":"364", "IS":"352", "IT":"380", "JE":"832", "JM":"388", "JO":"400", "JP":"392", "KE":"404", "KG":"417", "KH":"116", "KI":"296", "KM":"174", "KN":"659", "KP":"408", "KR":"410", "KW":"414", "KY":"136", "KZ":"398", "LA":"418", "LB":"422", "LC":"662", "LI":"438", "LK":"144", "LR":"430", "LS":"426", "LT":"440", "LU":"442", "LV":"428", "LY":"434", "MA":"504", "MC":"492", "MD":"498", "ME":"499", "MF":"663", "MG":"450", "MH":"584", "MK":"807", "ML":"466", "MM":"104", "MN":"496", "MO":"446", "MP":"580", "MQ":"474", "MR":"478", "MS":"500", "MT":"470", "MU":"480", "MV":"462", "MW":"454", "MX":"484", "MY":"458", "MZ":"508", "NA":"516", "NC":"540", "NE":"562", "NF":"574", "NG":"566", "NI":"558", "NL":"528", "NO":"578", "NP":"524", "NR":"520", "NU":"570", "NZ":"554", "OM":"512", "PA":"591", "PE":"604", "PF":"258", "PG":"598", "PH":"608", "PK":"586", "PL":"616", "PM":"666", "PN":"612", "PR":"630", "PS":"275", "PT":"620", "PW":"585", "PY":"600", "QA":"634", "RE":"638", "RO":"642", "RS":"688", "RU":"643", "RW":"646", "SA":"682", "SB":"090", "SC":"690", "SD":"729", "SE":"752", "SG":"702", "SH":"654", "SI":"705", "SJ":"744", "SK":"703", "SL":"694", "SM":"674", "SN":"686", "SO":"706", "SR":"740", "SS":"728", "ST":"678", "SV":"222", "SX":"534", "SY":"760", "SZ":"748", "TC":"796", "TD":"148", "TF":"260", "TG":"768", "TH":"764", "TJ":"762", "TK":"772", "TL":"626", "TM":"795", "TN":"788", "TO":"776", "TR":"792", "TT":"780", "TV":"798", "TW":"158", "TZ":"834", "UA":"804", "UG":"800", "UM":"581", "US":"840", "UY":"858", "UZ":"860", "VA":"336", "VC":"670", "VE":"862", "VG":"092", "VI":"850", "VN":"704", "VU":"548", "WF":"876", "WS":"882", "XK":"983", "YE":"887", "YT":"175", "ZA":"710", "ZM":"894", "ZW":"716"}
+
+_GEOIP_URL = ("https://raw.githubusercontent.com/sapics/ip-location-db/main/"
+              "geo-whois-asn-country/geo-whois-asn-country-ipv4.csv")
+_geoip_cache = None  # sorted list of (start_int, end_int, cc)
+
+
+def _ip_to_int(ip):
+    try:
+        a, b, c, d = (int(x) for x in ip.strip().split("."))
+        return (a << 24) | (b << 16) | (c << 8) | d
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _load_geoip():
+    """Load a free CC0 IPv4->country range table once per build. Returns [] on failure."""
+    global _geoip_cache
+    if _geoip_cache is not None:
+        return _geoip_cache
+    _geoip_cache = []
+    try:
+        import csv, io
+        raw = _http_get(_GEOIP_URL, timeout=40).decode("utf-8", "replace")
+        rows = []
+        for rec in csv.reader(io.StringIO(raw)):
+            if len(rec) < 3:
+                continue
+            s, e = _ip_to_int(rec[0]), _ip_to_int(rec[1])
+            cc = (rec[2] or "").strip().upper()
+            if s is None or e is None or len(cc) != 2:
+                continue
+            rows.append((s, e, cc))
+        rows.sort()
+        _geoip_cache = rows
+        print(f"  \u00b7 GeoIP: {len(rows)} IPv4 ranges loaded")
+    except Exception as exc:  # noqa: BLE001
+        print(f"  ! GeoIP: load failed ({exc}) \u2014 ThreatFox IPs will be skipped on the map")
+    return _geoip_cache
+
+
+def _ip_to_cc(ip):
+    rows = _load_geoip()
+    n = _ip_to_int(ip)
+    if n is None or not rows:
+        return None
+    import bisect
+    i = bisect.bisect_right(rows, (n, 1 << 33, "ZZ")) - 1
+    if 0 <= i < len(rows) and rows[i][0] <= n <= rows[i][1]:
+        return rows[i][2]
+    return None
+
+
+_ACT = {"botnet_cc": "C2", "payload_delivery": "Payload delivery",
+        "payload": "Payload", "c2": "C2"}
+
+
+def _rec(cc, ip, threat, act, cve, src, link, hsh="", htype=""):
+    num = ISO2_TO_NUM.get((cc or "").upper())
+    if not num:
+        return None
+    return {"num": num, "cc": cc.upper(), "ip": ip, "threat": threat or "Unknown",
+            "act": act or "", "cve": (cve or "").upper(), "hash": hsh, "htype": htype,
+            "src": src, "link": link, "kev": False, "ran": False, "h": False}
+
+
+def fetch_feodo(limit: int = 300) -> list:
+    """abuse.ch Feodo Tracker C2 blocklist: IP + country + malware family."""
+    out = []
+    try:
+        data = _json.loads(_http_get(
+            "https://feodotracker.abuse.ch/downloads/ipblocklist.json", timeout=30
+        ).decode("utf-8", "replace"))
+    except Exception as exc:  # noqa: BLE001
+        print(f"  ! Feodo Tracker: fetch failed ({exc})")
+        return out
+    for d in (data or []):
+        ip = (d.get("ip_address") or "").strip()
+        cc = (d.get("country") or "").strip()
+        if not ip or not cc:
+            continue
+        r = _rec(cc, ip, d.get("malware") or "Unknown", "C2 (botnet)", "",
+                 "Feodo Tracker", f"https://feodotracker.abuse.ch/browse/host/{ip}/")
+        if r:
+            out.append(r)
+        if len(out) >= limit:
+            break
+    print(f"  \u00b7 Feodo Tracker: {len(out)} geolocated C2 hosts")
+    return out
+
+
+def fetch_threatfox_ips(limit: int = 300) -> list:
+    """ThreatFox IP indicators, geolocated via GeoIP; carries malware + any CVE tag."""
+    out = []
+    key = os.environ.get("THREATFOX_AUTH_KEY", "").strip()
+    if not key:
+        return out
+    try:
+        body = _json.dumps({"query": "get_iocs", "days": 3}).encode()
+        hdrs = dict(_HDRS); hdrs.update({"Auth-Key": key, "Content-Type": "application/json",
+                                         "Accept": "application/json"})
+        data = _json.loads(urlopen(Request("https://threatfox-api.abuse.ch/api/v1/",
+                                            data=body, headers=hdrs), timeout=30
+                                   ).read().decode("utf-8", "replace"))
+    except Exception as exc:  # noqa: BLE001
+        print(f"  ! ThreatFox IPs: fetch failed ({exc})")
+        return out
+    if data.get("query_status") != "ok":
+        return out
+    for d in (data.get("data") or []):
+        t = (d.get("ioc_type") or "").lower()
+        if t not in ("ip:port", "ip"):
+            continue
+        ioc = (d.get("ioc") or "").split(":")[0].strip()
+        cc = _ip_to_cc(ioc)
+        if not cc:
+            continue
+        tags = d.get("tags") or []
+        m = _CVE_RE.search(" ".join(tags) + " " + str(d.get("malware_printable") or ""))
+        act = _ACT.get((d.get("threat_type") or "").lower(), (d.get("threat_type") or "").replace("_", " ").title())
+        r = _rec(cc, ioc, d.get("malware_printable") or d.get("malware") or "Unknown",
+                 act or "C2", m.group(0) if m else "", "ThreatFox",
+                 f"https://threatfox.abuse.ch/ioc/{d.get('id','')}/")
+        if r:
+            out.append(r)
+        if len(out) >= limit:
+            break
+    print(f"  \u00b7 ThreatFox IPs: {len(out)} geolocated indicators")
+    return out
+
+
+def fetch_geo_threats() -> list:
+    """Unified geo-tagged records for the Threat Heat Map. Never raises."""
+    try:
+        recs = fetch_feodo() + fetch_threatfox_ips()
+        print(f"Geo heat map: {len(recs)} geolocated records")
+        return recs
+    except Exception as exc:  # noqa: BLE001
+        print(f"  ! Geo heat map: {exc}")
+        return []

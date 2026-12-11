@@ -75,7 +75,12 @@ _CODE = re.compile(r"^(CVE-\d{4}-\d+|CVSS.*)$", re.I)
 
 
 def _esc(s: str) -> str:
-    return (s or "").replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    # Escapes for BOTH element-text and attribute contexts (quotes included), so
+    # feed-derived values placed in attributes (href, data-q) cannot break out and
+    # inject event-handler attributes. Browsers render the entities back to glyphs
+    # in text, so this is safe everywhere.
+    return ((s or "").replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+            .replace('"', "&quot;").replace("'", "&#39;"))
 
 
 
@@ -383,7 +388,56 @@ def _mobile_ribbons(digests, iocs) -> str:
     return cve_html, hash_html, disc_html
 
 
-def render_inner(digests: dict[str, list[Item]], display=None, sources=None, iocs=None) -> str:
+def _heat_panel(geo) -> str:
+    """Threat Heat Map tab: choropleth of malicious infrastructure by country +
+    a drill-down table. Data is grouped by ISO-numeric country id so it lines up
+    with world.svg (served separately). Geometry is public; the data rides inside
+    the encrypted payload like the rest of the brief."""
+    recs = geo or []
+    DATA: dict = {}
+    for r in recs:
+        num = r.get("num")
+        if not num:
+            continue
+        DATA.setdefault(num, {"recs": []})["recs"].append({
+            "ip": r.get("ip", ""), "threat": r.get("threat", ""), "act": r.get("act", ""),
+            "cve": (r.get("cve") or "").upper(), "hash": r.get("hash", ""), "ht": r.get("htype", ""),
+            "kev": bool(r.get("kev")), "ran": bool(r.get("ran")), "h": bool(r.get("h")),
+            "src": r.get("src", ""), "lnk": r.get("link", ""), "notes": r.get("notes", ""),
+        })
+    counts = {k: len(v["recs"]) for k, v in DATA.items()}
+    kevc = {k: any(x["kev"] or x["ran"] for x in v["recs"]) for k, v in DATA.items()}
+    def _w(x):
+        return 3 if x["kev"] else 2 if x["ran"] else 1.5 if x["cve"] else 1
+    scores = {k: round(sum(_w(x) for x in v["recs"]), 1) for k, v in DATA.items()}
+    payload = json.dumps({"DATA": DATA, "COUNTS": counts, "SCORES": scores, "KEVC": kevc},
+                         separators=(",", ":")).replace("<", "\\u003c")
+    empty = "" if recs else '<div class="heat-empty">No geolocated indicators in this window.</div>'
+    return (
+        '<section class="panel" data-p="heat">'
+        '<p class="heat-sub">Malicious infrastructure by country &middot; CVE &middot; threat &middot; '
+        'IOC hash &middot; impact &middot; source: abuse.ch (Feodo Tracker / ThreatFox) + CISA KEV '
+        '&middot; hover or tap a country &middot; click a row to open the source</p>'
+        f'<div class="heat-card"><div id="heatmap" class="heatmap">{empty}</div></div>'
+        '<div class="heat-legend">'
+        '<span><span class="hdot" style="background:#243266"></span>No data</span>'
+        '<span><span class="hdot" style="background:#3f6fd1"></span>Low</span>'
+        '<span><span class="hdot" style="background:#F5A623"></span>Elevated</span>'
+        '<span><span class="hdot" style="background:#ef4444"></span>Major</span>'
+        '<span><span class="hring"></span>Hosts actively-exploited / ransomware</span>'
+        '<span class="heat-hint" style="flex-basis:100%">Shaded by severity &mdash; actively-exploited &amp; ransomware weigh heaviest</span></div>'
+        '<div class="heat-sumrow"><h2 id="heathead">All geolocated indicators</h2>'
+        '<span class="heat-hint" id="heathint">Showing all &middot; hover a country to filter</span></div>'
+        '<div class="tscroll"><table class="heattbl"><thead><tr>'
+        '<th>Country</th><th>CVE</th><th>Threat</th><th>Activity</th><th>Host IP</th>'
+        '<th>IOC hash</th><th>Impact</th><th>Source</th><th>Notes</th></tr></thead>'
+        '<tbody id="heattb"></tbody></table></div>'
+        f'<script id="heatdata" type="application/json">{payload}</script>'
+        '</section>'
+    )
+
+
+def render_inner(digests: dict[str, list[Item]], display=None, sources=None, iocs=None, geo=None) -> str:
     """The secret part: dashboard + tabs + panels. This is what gets encrypted."""
     sections, section_limits, cap = _resolve_display(display)
     dash = _dashboard(digests, sources, sections)
@@ -391,6 +445,7 @@ def render_inner(digests: dict[str, list[Item]], display=None, sources=None, ioc
         f'<button class="tab{" active" if p == "daily" else ""}" data-t="{p}">{lbl}</button>'
         for p, lbl in _TABS
     )
+    tabs += '<button class="tab" data-t="heat">Heat Map</button>'  # Threat Heat Map
     # source strip: All + EVERY configured source (mandatory), busiest first.
     # JS hides the ones with no items in the current tab + active filter.
     from collections import Counter
@@ -405,6 +460,7 @@ def render_inner(digests: dict[str, list[Item]], display=None, sources=None, ioc
     panels = "".join(
         _panel(p, digests.get(p, []), sections, section_limits, cap) for p, _ in _TABS
     )
+    panels += _heat_panel(geo)
     mcve, mhash, mdisc = _mobile_ribbons(digests, iocs)
     search = (
         '<div class="cin-search">'
@@ -550,6 +606,37 @@ body{margin:0;background:var(--bg);color:var(--text);font:16px/1.55 var(--font);
 .cin-search.has .cin-x{display:block}
 .mrib.searching .mrib-track{transform:none!important;flex-wrap:wrap;white-space:normal}
 .mrib.searching .mribbon{overflow:visible}
+.heat-sub{color:var(--muted);font-size:12.5px;margin:0 0 12px}
+body.heaton .side,body.heaton .rail,body.heaton .mrib,body.heaton .srcstrip,body.heaton .srcstrip-l,body.heaton .cin-search{display:none!important}
+body.heaton .layout{display:block}
+body.heaton .main{width:100%;max-width:100%}
+.heat-card{background:#0b1335;border:1px solid var(--border);border-radius:16px;padding:8px;overflow:hidden}
+.heatmap{width:100%}.heatmap svg{width:100%;height:auto;display:block}
+.cty{fill:#243266;stroke:none;cursor:pointer;transition:fill .12s,filter .12s}
+.cty.low{fill:#3f6fd1}.cty.med{fill:#F5A623;filter:url(#glow)}.cty.hi{fill:#ef4444;filter:url(#glow)}
+.cty.kev{stroke:#ff6a6a;stroke-width:.9}
+#heatmap .cty.sel,#heatmap .cty:hover{stroke:var(--teal);stroke-width:1.6;filter:url(#glow)}
+.heat-legend{display:flex;gap:15px;align-items:center;flex-wrap:wrap;margin:10px 2px 0;font-size:12px;color:var(--muted)}
+.hdot{display:inline-block;width:11px;height:11px;border-radius:3px;margin-right:6px;vertical-align:-1px}
+.hring{display:inline-block;width:11px;height:11px;border-radius:3px;margin-right:6px;vertical-align:-1px;border:1.5px solid #ff6a6a}
+.heat-sumrow{display:flex;justify-content:space-between;align-items:baseline;margin:18px 2px 8px;gap:12px}
+.heat-sumrow h2{font-size:14px;margin:0;letter-spacing:.3px}
+.heat-hint{color:var(--muted);font-size:12px;white-space:nowrap}
+.heat-empty{color:var(--muted);text-align:center;padding:40px 10px;font-size:13px}
+.tscroll{overflow-x:auto;-webkit-overflow-scrolling:touch;border-radius:10px}
+.heattbl{width:100%;border-collapse:collapse;font-size:13px;min-width:1040px}
+.heattbl th{text-align:left;color:var(--muted);font-weight:600;font-size:11px;text-transform:uppercase;letter-spacing:.5px;padding:8px 10px;border-bottom:1px solid var(--border);white-space:nowrap}
+.heattbl td{padding:9px 10px;border-bottom:1px solid #1d2850;vertical-align:top}
+.heattbl tbody tr{cursor:pointer}.heattbl tbody tr:hover td{background:#17224d}
+.hcve{color:var(--teal);font-family:ui-monospace,Menlo,monospace;font-size:12px;white-space:nowrap;text-decoration:none}
+.hcve:hover{text-decoration:underline}
+.hip,.hhash{font-family:ui-monospace,Menlo,monospace;font-size:12px;color:#cdd5ff;white-space:nowrap}
+.hthreat{font-weight:600}
+.hht{color:#10163a;background:var(--teal);border-radius:4px;font-size:10px;font-weight:700;padding:1px 5px;margin-right:5px}
+.hb{border-radius:5px;font-size:10px;font-weight:700;padding:1px 6px;margin-right:4px;white-space:nowrap}
+.kevb{color:#fff;background:#d32f2f}.ranb{color:#10163a;background:#F5A623}.hcb{color:#10163a;background:#4fd1c5}
+.hmut{color:var(--muted)}.hnotes{color:var(--muted);font-size:12px;max-width:240px;white-space:normal}
+.hsrc .hext{color:var(--teal);font-weight:700}
 /* mobile CVE/hash ticker ribbons (hidden on wide desktop where the rail shows them) */
 .mfoot{margin-top:20px}
 .mrib{margin-bottom:8px}
@@ -624,8 +711,8 @@ body{margin:0;background:var(--bg);color:var(--text);font:16px/1.55 var(--font);
 """
 
 
-def build_plain(digests, share_url: str, brand: dict, display=None, sources=None, iocs=None) -> str:
-    return _shell(datetime.now(timezone.utc), render_inner(digests, display, sources, iocs), share_url, brand, None)
+def build_plain(digests, share_url: str, brand: dict, display=None, sources=None, iocs=None, geo=None) -> str:
+    return _shell(datetime.now(timezone.utc), render_inner(digests, display, sources, iocs, geo), share_url, brand, None)
 
 
 def build_encrypted(salt_b64, iv_b64, ct_b64, iters, share_url: str, brand: dict) -> str:
@@ -668,6 +755,7 @@ def _shell(now, inner, share_url, brand, encrypted) -> str:
               "t.onclick=function(){var p=t.dataset.t;"
               "document.querySelectorAll('.tab').forEach(function(x){x.classList.toggle('active',x===t)});"
               "document.querySelectorAll('.panel').forEach(function(s){s.classList.toggle('active',s.dataset.p===p)});"
+              "document.body.classList.toggle('heaton',p==='heat');"
               "document.querySelectorAll('.dashwin').forEach(function(w){w.classList.toggle('active',w.dataset.w===p)});"
               "if(window.cinUpdate)cinUpdate();"
               "};});}")
@@ -764,10 +852,11 @@ def _shell(now, inner, share_url, brand, encrypted) -> str:
         "var b=document.getElementById('themeBtn');if(b)b.onclick=function(){"
         "var n=(document.documentElement.dataset.theme==='light')?'dark':'light';"
         "try{localStorage.setItem('cindera-theme',n)}catch(e){}applyTheme(n);};}"
+        """function bindHeat(){var dz=document.getElementById('heatdata');if(!dz)return;var H;try{H=JSON.parse(dz.textContent)}catch(e){return}var DATA=H.DATA,COUNTS=H.COUNTS,SCORES=H.SCORES||H.COUNTS,KEVC=H.KEVC,host=document.getElementById('heatmap');if(!host)return;function esc(s){return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;')}function safeUrl(u){u=String(u==null?'':u);var p=u.slice(0,8).toLowerCase();return (p.indexOf('http://')===0||p.indexOf('https://')===0)?u:''}function cls(n){return n>=8?'hi':n>=4?'med':n>=1?'low':''}function prio(x){return (x.kev?4:0)+(x.ran?2:0)+(x.cve?1:0)}function nameOf(id){var p=document.getElementById('c'+id);return p?p.getAttribute('data-name'):id}function sh(h){return h&&h.length>22?h.slice(0,12)+'…'+h.slice(-6):(h||'')}function badges(x){var b='';if(x.kev)b+='<span class="hb kevb">Actively exploited</span>';if(x.ran)b+='<span class="hb ranb">Ransomware</span>';if(x.h)b+='<span class="hb hcb">Healthcare</span>';return b||'<span class="hmut">—</span>'}function row(id,x){var nm=esc(nameOf(id));var cu=safeUrl('https://nvd.nist.gov/vuln/detail/'+encodeURIComponent(x.cve||''));var cve=x.cve?'<a class="hcve" href="'+esc(cu)+'" target="_blank" rel="noopener" onclick="event.stopPropagation()">'+esc(x.cve)+'</a>':'<span class="hmut">—</span>';var hs=x.hash?('<span class="hht">'+esc(x.ht||'')+'</span>'+esc(sh(x.hash))):'<span class="hmut">—</span>';var lk=safeUrl(x.lnk);return '<tr tabindex="0" data-lnk="'+esc(lk)+'" title="Open source ↗"><td>'+nm+'</td><td>'+cve+'</td><td class="hthreat">'+esc(x.threat)+'</td><td>'+esc(x.act||'')+'</td><td class="hip">'+esc(x.ip)+'</td><td class="hhash">'+hs+'</td><td>'+badges(x)+'</td><td class="hsrc">'+esc(x.src)+' <span class="hext">↗</span></td><td class="hnotes">'+(x.notes?esc(x.notes):'<span class="hmut">—</span>')+'</td></tr>'}function bindRows(){var tb=document.getElementById('heattb');if(!tb)return;tb.querySelectorAll('tr').forEach(function(tr){var u=tr.getAttribute('data-lnk');if(!u)return;tr.onclick=function(){window.open(u,'_blank','noopener')};tr.onkeydown=function(e){if(e.key==='Enter')window.open(u,'_blank','noopener')}})}function renderAll(){var all=[];Object.keys(DATA).forEach(function(id){DATA[id].recs.forEach(function(x){all.push([id,x])})});all.sort(function(A,B){var d=prio(B[1])-prio(A[1]);if(d)return d;return (SCORES[B[0]]||0)-(SCORES[A[0]]||0)});var h='';all.forEach(function(q){h+=row(q[0],q[1])});var tb=document.getElementById('heattb');if(tb)tb.innerHTML=h;var hd=document.getElementById('heathead');if(hd)hd.textContent='All geolocated indicators';var hn=document.getElementById('heathint');if(hn)hn.textContent='Showing all · hover a country to filter';bindRows()}function renderCountry(id){var d=DATA[id];if(!d)return;var h='';d.recs.slice().sort(function(a,b){return prio(b)-prio(a)}).forEach(function(x){h+=row(id,x)});var tb=document.getElementById('heattb');if(tb)tb.innerHTML=h;var hd=document.getElementById('heathead');if(hd)hd.textContent=nameOf(id)+' — '+d.recs.length+' indicator'+(d.recs.length>1?'s':'');var hn=document.getElementById('heathint');if(hn)hn.textContent='Tap elsewhere to reset';bindRows()}function colorMap(){Object.keys(SCORES).forEach(function(id){var el=document.getElementById('c'+id);if(!el)return;var c=cls(SCORES[id]||0);if(c)el.classList.add(c);if(KEVC[id])el.classList.add('kev')})}function bindCty(){document.querySelectorAll('#heatmap .cty').forEach(function(el){var id=el.getAttribute('data-id');el.addEventListener('mouseenter',function(){el.parentNode.parentNode.appendChild(el);if(DATA[id])renderCountry(id)});el.addEventListener('mouseleave',function(){if(!document.querySelector('#heatmap .cty.sel'))renderAll()});el.addEventListener('click',function(){document.querySelectorAll('#heatmap .cty.sel').forEach(function(y){y.classList.remove('sel')});if(DATA[id]){el.classList.add('sel');renderCountry(id)}else{renderAll()}})})}function draw(svg){host.innerHTML=svg;colorMap();bindCty();renderAll()}fetch('world.svg').then(function(r){return r.text()}).then(draw).catch(function(){host.innerHTML='<p class="heat-hint">Map unavailable — table only.</p>';renderAll()});}"""
     )
 
     if encrypted is None:
-        return head + f'<div id="app">{inner}</div>' + foot + f'<script>{tab_js}{filter_js}{extra_js}bindTabs();bindFilter();bindSearch();railAuto();bindActs();bindTheme();tickers();</script></body></html>'
+        return head + f'<div id="app">{inner}</div>' + foot + f'<script>{tab_js}{filter_js}{extra_js}bindTabs();bindFilter();bindSearch();railAuto();bindActs();bindTheme();tickers();bindHeat();</script></body></html>'
 
     gate = ('<div id="gate" class="gate"><div class="lk">&#128274;</div>'
             '<p>Members only. Enter the group passphrase.</p>'
@@ -786,7 +875,7 @@ def _shell(now, inner, share_url, brand, encrypted) -> str:
         "return dec.decode(await crypto.subtle.decrypt({name:'AES-GCM',iv:iv},k,ct));}"
         "async function attempt(p){try{document.getElementById('app').innerHTML=await unlock(p);"
         "document.getElementById('gate').style.display='none';"
-        "document.getElementById('app').style.display='block';bindTabs();bindFilter();bindSearch();railAuto();bindActs();bindTheme();tickers();return true;}catch(e){return false;}}"
+        "document.getElementById('app').style.display='block';bindTabs();bindFilter();bindSearch();railAuto();bindActs();bindTheme();tickers();bindHeat();return true;}catch(e){return false;}}"
         "document.getElementById('go').onclick=async function(){var p=document.getElementById('pw').value;"
         "if(!p){document.getElementById('err').textContent='Enter the passphrase';return;}"
         "document.getElementById('err').textContent='Checking…';"

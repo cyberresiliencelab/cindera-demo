@@ -8,6 +8,7 @@ from __future__ import annotations
 import argparse
 import base64
 import os
+from datetime import datetime, timezone
 from pathlib import Path
 
 import yaml
@@ -15,12 +16,12 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
 from cryptography.hazmat.primitives import hashes
 
-from .fetch import collect, fetch_iocs, rescan_hashes
+from .fetch import collect, fetch_iocs, rescan_hashes, fetch_geo_threats
 from .rank import rank
 from .site import build_encrypted, build_plain, render_inner
 
 ROOT = Path(__file__).resolve().parent.parent
-PBKDF2_ITERS = 250_000
+PBKDF2_ITERS = 600_000  # OWASP 2023 guidance for PBKDF2-HMAC-SHA256; iter count is embedded per-page, so older links keep decrypting
 
 
 def _encrypt(plaintext: str, passphrase: str):
@@ -45,37 +46,82 @@ def main() -> int:
 
     brand = cfg.get("brand", {"name": "Cyber Digest", "tagline": ""})
 
-    if cfg.get("demo"):
-        # DEMO MODE — seed from sample data; no network, no real intel.
-        from .demo import demo_build
-        sample_path = Path(args.config).resolve().parent / cfg.get("sample_file", "sample.yaml")
-        digests, iocs = demo_build(cfg, sample_path)
-    else:
-        digests = {}
-        for period in ("daily", "weekly", "monthly"):
-            digests[period] = rank(collect(cfg["sources"], period), cfg)
+    digests = {}
+    for period in ("daily", "weekly", "monthly"):
+        digests[period] = rank(collect(cfg["sources"], period), cfg)
 
-        iocs = []
-        if cfg.get("iocs", True):
-            iocs = fetch_iocs()
-            # rescan a bounded set of feeds that didn't publish hashes in their RSS
-            rescan_n = int(cfg.get("hash_rescan", 12))
-            if rescan_n:
-                iocs = iocs + rescan_hashes(digests.get("weekly", []), limit=rescan_n)
+    iocs = []
+    if cfg.get("iocs", True):
+        iocs = fetch_iocs()
+        # rescan a bounded set of feeds that didn't publish hashes in their RSS
+        rescan_n = int(cfg.get("hash_rescan", 12))
+        if rescan_n:
+            iocs = iocs + rescan_hashes(digests.get("weekly", []), limit=rescan_n)
+
+    # ---- Threat Heat Map: geo-tagged malicious infrastructure ----
+    geo = []
+    if cfg.get("heatmap", True):
+        geo = fetch_geo_threats()
+        # join CISA KEV impact flags (actively-exploited / ransomware) onto geo by CVE
+        kev_flags = {}
+        for it in digests.get("monthly", []):
+            tags = [str(t).upper() for t in getattr(it, "tags", [])]
+            cves = [t for t in tags if t.startswith("CVE-")]
+            if not cves:
+                continue
+            ak = ("ACTIVELY EXPLOITED" in tags) or getattr(it, "source", "") == "CISA KEV"
+            rn = "RANSOMWARE" in tags
+            for c in cves:
+                p = kev_flags.get(c, (False, False))
+                kev_flags[c] = (p[0] or ak, p[1] or rn)
+        for r in geo:
+            f = kev_flags.get((r.get("cve") or "").upper())
+            if f:
+                r["kev"], r["ran"] = f[0], (r.get("ran") or f[1])
 
     passphrase = os.environ.get("PAGE_PASSPHRASE", "").strip()
     if passphrase:
-        inner = render_inner(digests, cfg.get("display"), cfg.get("sources"), iocs)
+        inner = render_inner(digests, cfg.get("display"), cfg.get("sources"), iocs, geo)
         salt_b64, iv_b64, ct_b64 = _encrypt(inner, passphrase)
         page = build_encrypted(salt_b64, iv_b64, ct_b64, PBKDF2_ITERS, args.share_url, brand)
         mode = f"ENCRYPTED (AES-256-GCM, PBKDF2 {PBKDF2_ITERS} iters)"
     else:
-        page = build_plain(digests, args.share_url, brand, cfg.get("display"), cfg.get("sources"), iocs)
+        page = build_plain(digests, args.share_url, brand, cfg.get("display"), cfg.get("sources"), iocs, geo)
         mode = "PLAIN (public) — set PAGE_PASSPHRASE to lock it"
 
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     (out / "index.html").write_text(page, encoding="utf-8")
+
+    # ---- Threat Heat Map world geometry (public, non-sensitive) ----
+    world_svg = ROOT / "world.svg"
+    if world_svg.exists():
+        (out / "world.svg").write_bytes(world_svg.read_bytes())
+        print(f"Wrote {out/'world.svg'} (heat map geometry)")
+    else:
+        print("  ! world.svg not found at repo root — heat map will show table only")
+
+    # ---- alert beacon for the mobile app (Option 1 local notifications) ----
+    # Public, NON-SENSITIVE change-signal only: counts + a signature over the set of
+    # critical / high-healthcare item links. No titles are exposed. The app polls this,
+    # and when `sig` changes it raises a GENERIC local notification; details stay behind
+    # the passphrase in the app.
+    import hashlib
+    import json as _json
+    recent = digests.get("daily") or digests.get("weekly") or []
+    crit = [i for i in recent if getattr(i, "severity", "") == "critical"]
+    health_hi = [i for i in recent if getattr(i, "category", "") == "health"
+                 and getattr(i, "severity", "") in ("critical", "high")]
+    ids = sorted({i.link for i in crit} | {i.link for i in health_hi})
+    sig = hashlib.sha256("|".join(ids).encode()).hexdigest()[:16]
+    beacon = {
+        "ts": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "sig": sig,
+        "n_critical": len(crit),
+        "n_health": len(health_hi),
+    }
+    (out / "alerts.json").write_text(_json.dumps(beacon), encoding="utf-8")
+    print(f"Wrote {out/'alerts.json'} (sig {sig}, critical {len(crit)}, health {len(health_hi)})")
     print(f"Wrote {out/'index.html'} [{mode}] "
           f"(daily {len(digests['daily'])}, weekly {len(digests['weekly'])}, "
           f"monthly {len(digests['monthly'])})")
