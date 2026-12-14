@@ -93,3 +93,9 @@ cvss_critical_threshold: 9.0
 
 # ---- Heat map removed from the app; skip the now-unused geo fetch ----
 heatmap: false
+
+# ---- DEMO MODE (this repo only — never set these on the main/production repo) ----
+# Soft usage cap: visitors may open this many external source links, then further
+# click-throughs are blocked with a "contact for full access" nudge (QR + email + phone).
+demo: true
+demo_clicks: 5
