@@ -729,8 +729,42 @@ body.heaton .main{width:100%;max-width:100%}
 """
 
 
-def build_plain(digests, share_url: str, brand: dict, display=None, sources=None, iocs=None, geo=None) -> str:
-    return _shell(datetime.now(timezone.utc), render_inner(digests, display, sources, iocs, geo), share_url, brand, None)
+_QR_B64 = "iVBORw0KGgoAAAANSUhEUgAAAUoAAAFKAQAAAABTUiuoAAADk0lEQVR42u2bwY0rOQxEn74E+KgGJgCHws5gQ/qYkDYDNrCJOAP5aECN2gPVxuztX5czjYahAXQZmixWFeki/vA5fvHHz8/Vn6v/s6tHKaVstOfOs5wb8ee5HWcpjeMspZSSNwJILmn2eJ3ukuqwiUmaMLsklzxxBOLfnNh1QJLkE9PgCounL5jWvWG3x36Tzo2yGd3BsuNAe5/mB4JyH2cB9tn2fyZt+pk8Am8ccA3A6rDABKDK6cqOA7+AUkqD8+6zf77un3DAMbu/NiYHz1LKnjoHrmcsGIzvnS5A430hcy/QWKB3HQCqFFVQh6WPwIQ6kLwO6IqzBhpo2PrMHAEp0A80rMqrvAYXwqocLGKSOAfWZ/fZfRLJYPFOeBOkxBGog4lFOUTyA/QoClcUReoqqJLkVT67S5pYHabBhCqPMvkGOUB0wMliRFJA4rdgRK+7bvLbY9ejALdHgaNxnHcvpdzGwTM7IxrG1/yXVy1WHCAwk2vDo3XXY28cAP2zwavsksDKXUAdyZXRZHHC+YUOze5VXqM1ZPcH6jhWE3wW4Cx7GAXRE8+N+fydGwfAFh3qipKfEN6IBm+BnLkKumtQh12FYKsVDquSBtlZsYIERsnP0IZBj4d9DVRmRiTXelWHBS8CC7IU8jk7K/bZna4LDZZeXsnQvSZXRqsD1qsthnOuYf/xCtJGoAHnRgG2v6s4P2gUup/3AcerUUDpveLlAsXQxMIfexvF9PQ44GDzksmBAFWqgzoI23wm7wXBglQHVR58YEIdpmHhmaRHwi+c0GcPemDLP+eiCrlzAAsyEKZojFBDHUdRpFbHCwfoVy3IwyJbmHBx5uQTE3nQvxgaSnr7h1UC0zdwy6MQov2FQz4xIhrd0+sCXVOSdRgWfXB2LcmQnQ/EtFRLG65lkrconsn9gXVVj/3crGzGc7/JG4C97mpwe+y3R+5NqoA7gv9c0yJjMWTPvke0GFF4RGtiKMXILCYpGpZfF3SFCRBNgYAFebjE706RFwciAXiVfQLd6Zoc7blfislv2ecF7y/9XfXBB0IjZPeIfl3S4Dg3eP4ODATaSoOVHrn3Cc/GxE6gf/L8K+Ym82PA0aYX0NiyT80IdzQ64Lyc8/COLrGQfqvWbsPqoOozBDI9dms5758t+1ZtFSe8GhUK1OnnZm1yGxvd2zjSO6XBA2NyFAQp2mJdS1ZKrY7Lz++Mfq5++6v/AuJ07EBkCPQeAAAAAElFTkSuQmCC"
+
+_DEMO_JS = """(function(){
+var LIMIT=__LIMIT__,KEY="cindera-demo-opens",QR="data:image/png;base64,__QR__",
+MAIL="cyberresiliencelab@gmail.com",TEL="+919059839341";
+function cnt(){try{return parseInt(localStorage.getItem(KEY)||"0",10)||0}catch(e){return 0}}
+function setc(n){try{localStorage.setItem(KEY,String(n))}catch(e){}}
+function bar(){var left=Math.max(0,LIMIT-cnt());var b=document.getElementById("demobar");
+if(!b){b=document.createElement("div");b.id="demobar";
+b.style.cssText="position:sticky;top:0;z-index:9999;background:#E8421C;color:#fff;font:500 12.5px/1.4 Inter,system-ui,sans-serif;padding:7px 14px;text-align:center;cursor:pointer";
+b.onclick=function(){show();};document.body.insertBefore(b,document.body.firstChild);}
+b.innerHTML="Demo preview \\u2014 "+left+" of "+LIMIT+" source links left \\u00b7 <span style='text-decoration:underline'>Contact for full access</span>";}
+function show(){var m=document.getElementById("demomodal");if(m){m.style.display="flex";return;}
+m=document.createElement("div");m.id="demomodal";
+m.style.cssText="position:fixed;inset:0;z-index:10000;background:rgba(0,0,0,.65);display:flex;align-items:center;justify-content:center;padding:22px";
+m.innerHTML="<div style='background:#12151c;color:#e8edf5;max-width:340px;width:100%;border-radius:16px;padding:24px;text-align:center;font:400 14px/1.6 Inter,system-ui,sans-serif'>"
++"<div style='font-size:18px;font-weight:600;margin-bottom:6px'>Want the full brief?</div>"
++"<p style='margin:0 0 16px;color:#aeb6c4'>This is a limited demo. Contact us for full access to the live Cindera threat brief.</p>"
++"<img src='"+QR+"' alt='Scan to save our contact' width='168' height='168' style='background:#fff;padding:8px;border-radius:12px;image-rendering:pixelated'>"
++"<div style='margin:12px 0 2px;font-size:12px;color:#8a93a3'>Scan to save our contact</div>"
++"<div style='margin-top:12px;display:flex;flex-direction:column;gap:8px'>"
++"<a data-demoallow='1' href='mailto:"+MAIL+"' style='color:#FF7A2E;text-decoration:none;font-weight:500'>"+MAIL+"</a>"
++"<a data-demoallow='1' href='https://wa.me/919059839341' target='_blank' rel='noopener' style='color:#FF7A2E;text-decoration:none;font-weight:500'>"+TEL+"</a>"
++"</div>"
++"<button id='democlose' style='margin-top:16px;background:none;border:none;color:#8a93a3;font-size:13px;cursor:pointer'>Close</button>"
++"</div>";
+document.body.appendChild(m);
+m.addEventListener("click",function(ev){if(ev.target===m)m.style.display="none";});
+document.getElementById("democlose").onclick=function(){m.style.display="none";};}
+function ext(a){var h=a.getAttribute("href")||"";if(!/^https?:\\/\\//i.test(h))return false;try{return a.hostname!==location.hostname;}catch(e){return true;}}
+document.addEventListener("click",function(e){var a=e.target.closest?e.target.closest("a"):null;if(!a)return;if(a.getAttribute("data-demoallow"))return;if(!ext(a))return;var c=cnt();if(c>=LIMIT){e.preventDefault();e.stopPropagation();show();return;}setc(c+1);setTimeout(bar,0);},true);
+bar();})();"""
+
+
+def build_plain(digests, share_url: str, brand: dict, display=None, sources=None, iocs=None, geo=None, demo=0) -> str:
+    return _shell(datetime.now(timezone.utc), render_inner(digests, display, sources, iocs, geo), share_url, brand, None, demo)
 
 
 def build_encrypted(salt_b64, iv_b64, ct_b64, iters, share_url: str, brand: dict) -> str:
@@ -738,7 +772,7 @@ def build_encrypted(salt_b64, iv_b64, ct_b64, iters, share_url: str, brand: dict
     return _shell(datetime.now(timezone.utc), "", share_url, brand, enc)
 
 
-def _shell(now, inner, share_url, brand, encrypted) -> str:
+def _shell(now, inner, share_url, brand, encrypted, demo=0) -> str:
     name = brand.get("name", "Cindera")
     tagline = brand.get("tagline", "Your group's threat brief")
     wa = ("https://api.whatsapp.com/send?text="
@@ -874,7 +908,8 @@ def _shell(now, inner, share_url, brand, encrypted) -> str:
     )
 
     if encrypted is None:
-        return head + f'<div id="app">{inner}</div>' + foot + f'<script>{tab_js}{filter_js}{extra_js}bindTabs();bindFilter();bindSearch();railAuto();bindActs();bindTheme();tickers();</script></body></html>'
+        demo_js = _DEMO_JS.replace('__LIMIT__', str(int(demo))).replace('__QR__', _QR_B64) if demo else ''
+        return head + f'<div id="app">{inner}</div>' + foot + f'<script>{tab_js}{filter_js}{extra_js}bindTabs();bindFilter();bindSearch();railAuto();bindActs();bindTheme();tickers();{demo_js}</script></body></html>'
 
     gate = ('<div id="gate" class="gate"><div class="lk">&#128274;</div>'
             '<p>Members only. Enter the group passphrase.</p>'

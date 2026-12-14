@@ -199,7 +199,8 @@ def main() -> int:
         page = build_encrypted(salt_b64, iv_b64, ct_b64, PBKDF2_ITERS, args.share_url, brand)
         mode = f"ENCRYPTED (AES-256-GCM, PBKDF2 {PBKDF2_ITERS} iters)"
     else:
-        page = build_plain(digests, args.share_url, brand, cfg.get("display"), cfg.get("sources"), iocs, geo)
+        page = build_plain(digests, args.share_url, brand, cfg.get("display"), cfg.get("sources"), iocs, geo,
+                          demo=(int(cfg.get("demo_clicks", 4)) if cfg.get("demo") else 0))
         mode = "PLAIN (public) — set PAGE_PASSPHRASE to lock it"
 
     out = Path(args.out)
