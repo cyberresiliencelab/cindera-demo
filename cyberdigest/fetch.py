@@ -7,7 +7,7 @@ import re
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urlencode
 
 import json as _json
 from urllib.request import Request, urlopen
@@ -521,3 +521,213 @@ def fetch_geo_threats() -> list:
     except Exception as exc:  # noqa: BLE001
         print(f"  ! Geo heat map: {exc}")
         return []
+
+
+# =========================================================================
+# ADDITIONAL INTELLIGENCE (phase 1)
+# EPSS scoring · MalwareBazaar hashes · FDA device recalls ·
+# ransomware.live healthcare victims · MITRE ATT&CK tagging.
+# Every fetcher is best-effort and NEVER raises — a dead source yields
+# empty results, never a broken build.
+# =========================================================================
+
+def fetch_epss(cves: list[str]) -> dict:
+    """CVE -> (epss_probability, percentile) from the free FIRST.org EPSS API.
+    No auth. Batches 100 CVEs per request. Never raises.
+    EPSS = modelled probability a CVE is exploited in the next 30 days."""
+    out: dict = {}
+    uniq = sorted({c.upper() for c in cves if c and c.upper().startswith("CVE-")})
+    if not uniq:
+        return out
+    for i in range(0, len(uniq), 100):
+        batch = uniq[i:i + 100]
+        url = "https://api.first.org/data/v1/epss?cve=" + ",".join(batch)
+        try:
+            with urlopen(Request(url, headers=_HDRS), timeout=30) as r:
+                data = _json.loads(r.read().decode("utf-8", "replace"))
+        except Exception as exc:  # noqa: BLE001
+            print(f"  ! EPSS: fetch failed ({exc})")
+            continue
+        for d in (data.get("data") or []):
+            cve = (d.get("cve") or "").upper()
+            try:
+                out[cve] = (float(d.get("epss") or 0.0), float(d.get("percentile") or 0.0))
+            except Exception:  # noqa: BLE001
+                continue
+    if out:
+        print(f"  · EPSS: scored {len(out)} CVEs")
+    return out
+
+
+def fetch_malwarebazaar(limit: int = 30) -> list[dict]:
+    """Recent malware-sample SHA256 hashes from abuse.ch MalwareBazaar.
+    Reuses the same abuse.ch Auth-Key as ThreatFox (mandatory since 2025-06-30).
+    Returns the SAME IOC dict shape as fetch_iocs. Never raises."""
+    key = (os.environ.get("THREATFOX_AUTH_KEY", "").strip()
+           or os.environ.get("ABUSECH_AUTH_KEY", "").strip())
+    if not key:
+        return []
+    url = "https://mb-api.abuse.ch/api/v1/"
+    body = urlencode({"query": "get_recent", "selector": "100"}).encode()
+    hdrs = dict(_HDRS)
+    hdrs.update({"Auth-Key": key,
+                 "Content-Type": "application/x-www-form-urlencoded",
+                 "Accept": "application/json"})
+    try:
+        with urlopen(Request(url, data=body, headers=hdrs), timeout=30) as r:
+            data = _json.loads(r.read().decode("utf-8", "replace"))
+    except Exception as exc:  # noqa: BLE001
+        print(f"  ! MalwareBazaar: fetch failed ({exc})")
+        return []
+    if data.get("query_status") != "ok":
+        print(f"  ! MalwareBazaar: status '{data.get('query_status')}' (check Auth-Key)")
+        return []
+    out: list[dict] = []
+    for d in (data.get("data") or [])[:limit]:
+        sha = (d.get("sha256_hash") or "").strip()
+        if not sha:
+            continue
+        fam = d.get("signature") or d.get("file_type") or "Unknown"
+        tags = d.get("tags") or []
+        m = _CVE_RE.search(" ".join(tags)) if tags else None
+        out.append({
+            "hash": sha, "htype": "SHA256", "malware": fam,
+            "cve": m.group(0).upper() if m else "",
+            "link": f"https://bazaar.abuse.ch/sample/{sha}/",
+        })
+    print(f"  · MalwareBazaar: {len(out)} sample hashes")
+    return out
+
+
+def fetch_fda_recalls(since: datetime, limit: int = 25) -> list[Item]:
+    """Recent medical-device recalls from the free openFDA device enforcement API
+    (no key for low volume). Returns Item objects (category 'health'). Never raises.
+    rank.py assigns final severity/score; we tag Class I/II to guide it."""
+    now = datetime.now(timezone.utc)
+    url = ("https://api.fda.gov/device/enforcement.json?search=report_date:["
+           + since.strftime("%Y%m%d") + "+TO+" + now.strftime("%Y%m%d")
+           + "]&sort=report_date:desc&limit=" + str(limit))
+    try:
+        with urlopen(Request(url, headers=_HDRS), timeout=30) as r:
+            data = _json.loads(r.read().decode("utf-8", "replace"))
+    except Exception as exc:  # noqa: BLE001
+        print(f"  ! FDA recalls: fetch failed ({exc})")
+        return []
+    items: list[Item] = []
+    for d in (data.get("results") or []):
+        try:
+            pub = datetime.strptime((d.get("report_date") or ""), "%Y%m%d").replace(tzinfo=timezone.utc)
+        except Exception:  # noqa: BLE001
+            pub = now
+        if pub < since:
+            continue
+        firm = (d.get("recalling_firm") or "").strip()
+        product = (d.get("product_description") or "").strip()
+        reason = (d.get("reason_for_recall") or "").strip()
+        cls = (d.get("classification") or "").strip()  # Class I / II / III
+        title = f"FDA device recall: {firm} — {product}".strip(" —")
+        it = Item(
+            title=title[:180],
+            link="https://www.fda.gov/medical-devices/medical-device-recalls",
+            summary=_clean(f"{cls}. {reason}" if cls else reason),
+            source="FDA openFDA", tier="advisory", weight=1.5,
+            published=pub, category="health",
+        )
+        it.tags = ["FDA", "device recall"] + ([cls] if cls else [])
+        items.append(it)
+    print(f"  · FDA recalls: {len(items)}")
+    return items
+
+
+_HEALTH_RE = re.compile(
+    r"health|hospital|medical|clinic|\bcare\b|pharma|dental|biotech|life scien|patient|"
+    r"therapeut|diagnost|physician|nursing|surgery|surgical|oncolog|pediatr|"
+    r"healthcare|wellness|laborator", re.I)
+
+
+def _parse_rl_date(s: str) -> datetime:
+    """Parse ransomware.live timestamps leniently."""
+    s = (s or "").strip()
+    for fmt in ("%Y-%m-%d %H:%M:%S.%f", "%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S",
+                "%Y-%m-%d", "%Y/%m/%d"):
+        try:
+            return datetime.strptime(s[:26], fmt).replace(tzinfo=timezone.utc)
+        except Exception:  # noqa: BLE001
+            continue
+    return datetime.now(timezone.utc)
+
+
+def fetch_ransomware_health(since: datetime, limit: int = 25) -> list[Item]:
+    """Recent ransomware-victim disclosures from ransomware.live (free API, no auth,
+    personal use), FILTERED to the health sector. Returns Item objects. Never raises."""
+    url = "https://api.ransomware.live/v2/recentvictims"
+    try:
+        with urlopen(Request(url, headers=_HDRS), timeout=30) as r:
+            data = _json.loads(r.read().decode("utf-8", "replace"))
+    except Exception as exc:  # noqa: BLE001
+        print(f"  ! ransomware.live: fetch failed ({exc})")
+        return []
+    rows = data if isinstance(data, list) else (data.get("data") or data.get("victims") or [])
+    items: list[Item] = []
+    for d in rows:
+        sector = str(d.get("activity") or d.get("sector") or "")
+        victim = str(d.get("victim") or d.get("post_title") or d.get("name") or "").strip()
+        group = str(d.get("group") or d.get("group_name") or "").strip()
+        if not victim:
+            continue
+        if not _HEALTH_RE.search(f"{sector} {victim}"):   # healthcare only
+            continue
+        pub = _parse_rl_date(d.get("discovered") or d.get("published") or d.get("date") or "")
+        if pub < since:
+            continue
+        country = str(d.get("country") or "")
+        link = str(d.get("url") or d.get("website") or "").strip()
+        if not _safe_link(link):
+            link = (f"https://www.ransomware.live/group/{group.lower()}"
+                    if group else "https://www.ransomware.live/recent")
+        it = Item(
+            title=f"Ransomware: {victim} claimed by {group or 'unknown group'}"[:180],
+            link=link,
+            summary=_clean(f"Health-sector victim listed on a ransomware leak site. "
+                           f"Sector: {sector or 'healthcare'}. Country: {country or 'n/a'}. "
+                           f"Group: {group or 'unknown'}."),
+            source="ransomware.live", tier="intel", weight=1.5,
+            published=pub, category="health",
+        )
+        it.tags = ["ransomware", "victim"] + ([group] if group else [])
+        items.append(it)
+        if len(items) >= limit:
+            break
+    print(f"  · ransomware.live (health): {len(items)}")
+    return items
+
+
+# MITRE ATT&CK technique tagging — keyword -> technique. Heuristic enrichment that
+# adds the technique CODE as a tag (the site renders CVE/technique codes as chips).
+_MITRE = [
+    (re.compile(r"phishing|spear[- ]?phish|malspam", re.I), "T1566"),
+    (re.compile(r"ransomware|data encrypted for impact", re.I), "T1486"),
+    (re.compile(r"\bRDP\b|remote desktop", re.I), "T1021.001"),
+    (re.compile(r"valid account|stolen credential|credential stuffing", re.I), "T1078"),
+    (re.compile(r"public[- ]facing|web application attack|sql injection|exploit.*applicat", re.I), "T1190"),
+    (re.compile(r"powershell", re.I), "T1059.001"),
+    (re.compile(r"living off the land|lolbas|lolbin", re.I), "T1218"),
+    (re.compile(r"exfiltrat|data theft|stole.*data", re.I), "T1041"),
+    (re.compile(r"lateral movement", re.I), "T1021"),
+    (re.compile(r"command[- ]and[- ]control|\bC2\b|command & control", re.I), "T1071"),
+    (re.compile(r"privilege escalation", re.I), "T1068"),
+    (re.compile(r"supply chain", re.I), "T1195"),
+    (re.compile(r"\bVPN\b|remote access|external remote service", re.I), "T1133"),
+]
+
+
+def tag_mitre(it: Item) -> None:
+    """Append up to 3 MITRE ATT&CK technique codes (as tags) inferred from the item."""
+    blob = f"{getattr(it,'title','')} {getattr(it,'summary','')} {' '.join(str(t) for t in getattr(it,'tags',[]))}"
+    added = 0
+    for rx, tech in _MITRE:
+        if added >= 3:
+            break
+        if rx.search(blob) and tech not in it.tags:
+            it.tags.append(tech)
+            added += 1
